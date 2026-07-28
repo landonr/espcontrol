@@ -63,6 +63,45 @@ curl -s "http://<device-ip>/text/Button%20On%20Color?detail=all"
 The setup page writes to these same text/select/number/switch entities, so the
 REST response shows the exact compact string firmware will parse.
 
+## Backup Export and Import
+
+The Backup card's two buttons do not use the per-entity REST API. Both go through
+the device's [config API](../docs/reference/config-api.md):
+
+- **Export** issues one `GET /api/config` and downloads the panel's bytes
+  unchanged. The device's envelope carries the `raw` string it actually stores for
+  each card, so a restore is byte-exact instead of re-encoded, and the file cannot
+  disagree with what is saved. If the request fails - older firmware, or the docs
+  preview with no device behind it - the page falls back to
+  `backupEnvelopeFromState()` and warns that the file came from the browser.
+- **Import** plans the file in the browser, applies the planned values to page
+  state, then sends one atomic `POST /api/config/import`. Cards are given their
+  `raw` string on the way out, because a browser-built envelope has none and the
+  firmware imports cards from `raw`.
+
+Three things here are load-bearing:
+
+**One request, not sixty.** Import used to write each entity individually, so a
+value the panel rejected part way through left it half-configured with no way to
+tell. `/api/config/import` validates everything first and applies nothing if any
+value fails. Anything that reintroduces a per-entity write during import takes that
+guarantee away.
+
+**Version 1 handling stays in the browser.** The firmware refuses v1 envelopes
+outright, so `planBackupImport` and the v1 migration must keep running here and the
+request must always be v2. Fitting an old layout onto the current grid is the
+browser's job; duplicating it in C++ would be a good way to get it subtly wrong.
+
+**A rejected import reloads the page.** The page is left showing values the panel
+refused, so `backupApplyToPanel` names the rejected keys and reloads, rebuilding
+state from the device.
+
+`check_web_browser_smoke.js` stubs the config API and asserts all of it: that
+export reads the endpoint and downloads its bytes verbatim, that the fallback
+warns, that an import sends exactly one request whose envelope is v2 with a `raw`
+string per card, that a v1 file is still migrated, and that a rejected import names
+the keys and reloads.
+
 ## Adding a Card Settings UI
 
 For a card type named `example`, create or update:

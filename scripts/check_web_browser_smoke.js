@@ -91,12 +91,70 @@ function routeContentType(url) {
   return "text/plain";
 }
 
-async function installRoutes(context, slug) {
+// Stands in for the panel's HTTP config API. Backup export and import go through
+// it (GET /api/config, POST /api/config/import), so the stub has to be a real
+// endpoint rather than the blanket 204 every other espcontrol.test path gets - a
+// 204 reads as success with an empty body, which is exactly the failure these
+// checks exist to catch.
+//
+// `configJson` is text, not an object, so a test can assert the export downloads
+// the panel's bytes verbatim instead of a browser re-serialisation of them.
+function createDeviceApi(device, slots) {
+  return {
+    configJson: JSON.stringify(panelConfigFixture(device, slots), null, 2),
+    configStatus: 200,
+    configReads: 0,
+    importStatus: 200,
+    importReport: null,
+    imports: [],
+  };
+}
+
+function successImportReport() {
+  return {
+    ok: true,
+    applied: 65,
+    unchanged: 0,
+    skipped: 0,
+    failed: 0,
+    results: [],
+    etag: "26c20fbc",
+    dry_run: false,
+    atomic: true,
+    applied_any: true,
+  };
+}
+
+async function installRoutes(context, slug, api = createDeviceApi(slug, 0)) {
   const scriptPath = path.join(WEB_OUTPUT_DIR, slug, "www.js");
   assert(fs.existsSync(scriptPath), `${slug}: generated web UI does not exist at ${scriptPath}`);
 
   await context.route("**/*", async (route) => {
-    const requestUrl = new URL(route.request().url());
+    const request = route.request();
+    const requestUrl = new URL(request.url());
+    if (requestUrl.hostname === "espcontrol.test" && requestUrl.pathname === "/api/config" &&
+        request.method() === "GET") {
+      api.configReads++;
+      if (api.configStatus !== 200) {
+        await route.fulfill({ status: api.configStatus, contentType: "text/plain", body: "" });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: api.configJson });
+      return;
+    }
+    if (requestUrl.hostname === "espcontrol.test" && requestUrl.pathname === "/api/config/import" &&
+        request.method() === "POST") {
+      const body = request.postData() || "";
+      let envelope = null;
+      try { envelope = JSON.parse(body); } catch (_) { envelope = null; }
+      api.imports.push({ body, envelope });
+      await route.fulfill({
+        status: api.importStatus,
+        contentType: "application/json",
+        body: JSON.stringify(api.importReport || successImportReport()),
+      });
+      return;
+    }
     if (requestUrl.hostname === "espcontrol.test" && requestUrl.pathname === `/${slug}`) {
       await route.fulfill({ status: 200, contentType: "text/html", body: htmlFor(slug) });
       return;
@@ -154,6 +212,45 @@ async function installFakeEventSource(page) {
       }
     };
   });
+}
+
+// Captures what Export hands to the browser without letting a download escape the
+// harness, so the exported bytes can be asserted directly.
+async function installDownloadCapture(page) {
+  await page.addInitScript(() => {
+    window.__downloads = [];
+    var createObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = function (blob) {
+      var url = createObjectURL(blob);
+      var entry = { url: url, type: (blob && blob.type) || "", text: null, name: "" };
+      window.__downloads.push(entry);
+      if (blob && blob.text) blob.text().then(function (text) { entry.text = text; });
+      return url;
+    };
+    var click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.hasAttribute("download")) {
+        var href = this.href;
+        for (var i = 0; i < window.__downloads.length; i++) {
+          if (window.__downloads[i].url === href) window.__downloads[i].name = this.download;
+        }
+        return;
+      }
+      return click.apply(this, arguments);
+    };
+  });
+}
+
+async function waitForDownload(page, label) {
+  const handle = await page.waitForFunction(() => {
+    var downloads = window.__downloads || [];
+    var last = downloads[downloads.length - 1];
+    if (!last || last.text === null || !last.name) return false;
+    return { name: last.name, text: last.text, type: last.type };
+  }, undefined, { timeout: 5000 }).catch(() => {
+    assert.fail(`${label}: no file was offered for download`);
+  });
+  return handle.jsonValue();
 }
 
 function seededEvents() {
@@ -750,6 +847,15 @@ async function waitForAnyPost(posts, expectedList, label, startIndex = 0) {
   assert.fail(`${label}: expected one of ${JSON.stringify(expectedList)}, got ${JSON.stringify(posts.slice(startIndex), null, 2)}`);
 }
 
+async function waitForImports(api, count, label) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (api.imports.length >= count) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`${label}: expected ${count} POST /api/config/import request(s), got ${api.imports.length}`);
+}
+
 function backupButtons(count) {
   const buttons = Array.from({ length: count }, () => ({}));
   buttons[0] = { entity: "light.kitchen", label: "Kitchen", icon: "Lightbulb", icon_on: "Lightbulb" };
@@ -818,6 +924,49 @@ function backupFixture(device, slots) {
   };
 }
 
+// The panel's own copy of its configuration, as GET /api/config serves it: the same
+// v2 envelope plus `exported_at`, `etag`, and a `raw` string on every card. The raw
+// strings are deliberately not what the browser would re-encode from the parsed
+// fields, so a byte-for-byte export assertion proves the file came from the device.
+function panelConfigFixture(device, slots) {
+  const envelope = backupFixture(device, slots);
+  envelope.etag = "26c20fbc";
+  envelope.buttons = envelope.buttons.map((button, index) => {
+    const withRaw = { slot: index + 1, raw: BUTTON_FIXTURES[index] || "" };
+    Object.keys(button).forEach((key) => { withRaw[key] = button[key]; });
+    return withRaw;
+  });
+  return envelope;
+}
+
+// A version 1 envelope, the shape the firmware refuses outright. The browser has to
+// migrate it and send version 2, which is why the v1 handling stays in the page.
+function legacyV1Fixture() {
+  return {
+    version: 1,
+    device: "large-panel",
+    button_order: "2w,1,3",
+    button_on_color: "AA5500",
+    button_off_color: "101010",
+    sensor_card_color: "202020",
+    buttons: [
+      { entity: "light.kitchen", label: "Kitchen", icon: "Auto", icon_on: "Lightbulb" },
+      { label: "Rooms", icon: "Home", type: "subpage" },
+      { entity: "climate.hall", label: "Hall", type: "climate" },
+    ],
+    subpages: {
+      2: "1,B|media_player.living:Living:Speaker:Auto:play_pause::media",
+    },
+    settings: {
+      indoor_temp_enable: true,
+      outdoor_temp_enable: true,
+      indoor_temp_entity: "sensor.indoor_temperature",
+      outdoor_temp_entity: "sensor.outdoor_temperature",
+      timezone: "Europe/London (GMT+0)",
+    },
+  };
+}
+
 function writeJsonFixture(name, value) {
   fs.mkdirSync(FAILURE_DIR, { recursive: true });
   const file = path.join(os.tmpdir(), `${name}-${process.pid}-${Date.now()}.json`);
@@ -878,19 +1027,93 @@ async function startBannerCapture(page) {
   });
 }
 
-async function assertBackupImportSmoke(page, posts, testCase) {
+// Export must hand over the panel's own file, byte for byte.
+//
+// The device's envelope carries a `raw` string per card, so restoring it is exact
+// rather than re-encoded, and it cannot disagree with what is actually saved. If the
+// browser rebuilt the file from page state instead, the bytes would differ and this
+// fails - which is the whole point of reading the panel.
+async function assertBackupExportSmoke(page, api, label) {
+  await openBackupControls(page);
+  const readsBefore = api.configReads;
+  await page.evaluate(() => { window.__downloads.length = 0; });
+  await page.getByRole("button", { name: "Export" }).click();
+  const exported = await waitForDownload(page, `${label}: export`);
+  assert.strictEqual(api.configReads, readsBefore + 1, `${label}: export reads GET /api/config once`);
+  assert.strictEqual(exported.text, api.configJson,
+    `${label}: export downloads the panel's bytes verbatim, not a re-serialisation`);
+  assert(/^espcontrol-.*-\d{4}-\d{2}-\d{2}\.json$/.test(exported.name),
+    `${label}: exported file keeps its generated name (${exported.name})`);
+}
+
+// Older firmware has no config API, and the docs preview has no device at all. The
+// page still has to produce a usable file, and has to say where it came from.
+async function assertBackupExportFallbackSmoke(page, api, testCase) {
+  await startBannerCapture(page);
+  await openBackupControls(page);
+  api.configStatus = 503;
+  try {
+    await page.evaluate(() => { window.__downloads.length = 0; });
+    await page.getByRole("button", { name: "Export" }).click();
+    const exported = await waitForDownload(page, "export fallback");
+    const envelope = JSON.parse(exported.text);
+    assert.strictEqual(envelope.version, 2, "export fallback still writes a version 2 envelope");
+    assert.strictEqual(envelope.format, "espcontrol.backup", "export fallback keeps the envelope format");
+    assert.strictEqual(envelope.device, testCase.slug, "export fallback names this device");
+    const banners = await page.evaluate(() => window.__bannerMessages || []);
+    assert(
+      banners.some((entry) => entry.className.includes("sp-warning") &&
+        entry.text.includes("panel's own copy was unavailable")),
+      `export fallback warns that the file came from the page: ${JSON.stringify(banners)}`
+    );
+  } finally {
+    api.configStatus = 200;
+  }
+}
+
+async function assertBackupImportSmoke(page, posts, api, testCase) {
   const before = posts.length;
+  api.imports.length = 0;
   await importBackup(page, backupFixture(testCase.slug, testCase.slots), "same-device-backup");
   await page.waitForSelector(".sp-banner.sp-success");
   assert((await page.locator(".sp-banner").textContent()).includes("Configuration imported successfully"), "same-device import succeeds");
-  await waitForPost(posts, { domain: "text", name: "button_on_color", action: "set", value: "AA5500" }, "backup color import", before);
-  await waitForPost(posts, { domain: "text", name: "button_3_config", action: "set" }, "backup subpage button config", before);
-  await waitForPost(posts, { domain: "text", name: "Subpage 3 Config", action: "set" }, "backup subpage config", before);
-  await waitForPost(posts, { domain: "select", name: "screen__timezone", action: "set", option: "Europe/London (GMT+0)" }, "backup timezone import", before);
-  await waitForPost(posts, { domain: "select", name: "screen__language", action: "set", option: "en" }, "backup language import", before);
-  await waitForPost(posts, { domain: "switch", name: "screen__clock_bar_time", action: "turn_on" }, "backup clock bar time reset", before);
-  await waitForPost(posts, { domain: "number", name: "Screen: Daytime Brightness", action: "set", value: "88" }, "backup brightness import", before);
-  await waitForPost(posts, { domain: "select", name: "screen__rotation", action: "set", option: "90" }, "backup rotation import", before);
+
+  // One request, and nothing else. A per-entity write here would mean a value the
+  // panel rejects can leave it half-configured, which is what moving import onto the
+  // atomic endpoint was for.
+  await waitForPost(posts, { path: "/api/config/import" }, "backup import posts one envelope", before);
+  await waitForImports(api, 1, "same-device import");
+  assert.deepStrictEqual(
+    posts.slice(before).map((post) => post.path),
+    ["/api/config/import"],
+    "import writes nothing to the panel outside the single atomic request"
+  );
+  assert.strictEqual(api.imports.length, 1, "import sends exactly one envelope");
+
+  const envelope = api.imports[0].envelope;
+  assert(envelope, "the imported envelope is valid JSON");
+  assert.strictEqual(envelope.version, 2, "import sends a version 2 envelope");
+  assert.strictEqual(envelope.format, "espcontrol.backup", "import sends an espcontrol.backup envelope");
+  assert.strictEqual(envelope.device, testCase.slug, "import names the device it is being applied to");
+  assert.strictEqual(envelope.button_on_color, "AA5500", "import carries the imported colours");
+  assert.strictEqual(envelope.settings.timezone, "Europe/London (GMT+0)", "import carries the imported timezone");
+  assert.strictEqual(envelope.settings.language, "en", "import carries the imported language");
+  assert.strictEqual(envelope.settings.clock_bar_time, true, "import carries the imported clock bar state");
+  assert.strictEqual(envelope.screen.brightness_day, 88, "import carries the imported brightness");
+  assert.strictEqual(envelope.settings.screen_rotation, "90", "import carries the imported rotation");
+
+  // The firmware imports cards from `raw`; a browser-built envelope has none unless
+  // the page adds it, so its absence would silently skip every card.
+  assert.strictEqual(envelope.buttons.length, testCase.slots, "import sends one entry per slot");
+  envelope.buttons.forEach((button, index) => {
+    assert.strictEqual(button.slot, index + 1, `card ${index + 1} declares its slot`);
+    assert.strictEqual(typeof button.raw, "string", `card ${index + 1} carries the raw string the firmware imports from`);
+  });
+  const rawStrings = envelope.buttons.map((button) => button.raw);
+  assert(rawStrings.some((raw) => raw.startsWith("light.kitchen;Kitchen;")),
+    `import serialises the imported cards: ${JSON.stringify(rawStrings)}`);
+  assert.strictEqual(typeof envelope.subpages["3"], "string",
+    "subpages are sent in the serialised string form the firmware accepts");
 
   await importBackup(page, "{", "invalid-backup");
   await page.waitForSelector(".sp-banner.sp-error");
@@ -905,6 +1128,68 @@ async function assertBackupImportSmoke(page, posts, testCase) {
       (entry.text.includes("different panel") || entry.text.includes("slots"))),
     `cross-device import shows an adaptation warning: ${JSON.stringify(warnings)}`
   );
+}
+
+// Version 1 backups: the firmware refuses them outright, so the browser has to
+// migrate and send version 2. If the page ever forwarded the file as-is, the panel
+// would reject it and every old backup would become unrestorable.
+//
+// Runs after the layout-sensitive checks - a v1 envelope remaps the grid, so leaving
+// it applied would move the cards those checks edit.
+async function assertLegacyV1ImportSmoke(page, api, testCase) {
+  api.imports.length = 0;
+  await importBackup(page, legacyV1Fixture(), "legacy-v1-backup");
+  await waitForImports(api, 1, "legacy v1 import");
+  await page.waitForSelector(".sp-banner.sp-success");
+  assert.strictEqual(api.imports.length, 1, "a version 1 backup still results in one import request");
+  const migrated = api.imports[0].envelope;
+  assert.strictEqual(migrated.version, 2, "a version 1 backup is migrated to version 2 before it is sent");
+  assert.strictEqual(migrated.format, "espcontrol.backup", "the migrated envelope keeps the envelope format");
+  assert.strictEqual(migrated.device, testCase.slug, "the migrated envelope targets this device");
+  assert(migrated.buttons.every((button) => typeof button.raw === "string"),
+    "the migrated envelope still carries a raw string per card");
+  const rawStrings = migrated.buttons.map((button) => button.raw);
+  assert(rawStrings.some((raw) => raw.startsWith("light.kitchen;Kitchen;")),
+    `the migrated envelope carries the v1 cards: ${JSON.stringify(rawStrings)}`);
+}
+
+// A rejected import leaves the page showing values the panel refused, so it has to
+// name them and reload. Runs last for a case: the reload it schedules would otherwise
+// wipe the seeded state out from under later checks.
+async function assertBackupImportFailureSmoke(page, api, testCase) {
+  api.importStatus = 400;
+  api.importReport = {
+    ok: false,
+    applied: 0,
+    unchanged: 0,
+    skipped: 0,
+    failed: 1,
+    results: [
+      { key: "settings.timezone", result: "bad_value", detail: "not a valid option; 3 available" },
+    ],
+    etag: "26c20fbc",
+    dry_run: false,
+    atomic: true,
+    applied_any: false,
+  };
+  try {
+    api.imports.length = 0;
+    // The reload is scheduled for six seconds after the banner, so the watch has to
+    // be armed before the import runs.
+    const reloaded = page.waitForEvent("framenavigated", { timeout: 12000 }).then(() => true, () => false);
+    await startBannerCapture(page);
+    await importBackup(page, backupFixture(testCase.slug, testCase.slots), "rejected-backup");
+    await waitForImports(api, 1, "rejected import");
+    await page.waitForSelector(".sp-banner.sp-error");
+    const message = await page.locator(".sp-banner").textContent();
+    assert(message.includes("nothing was applied"), `a rejected import says nothing was applied: ${message}`);
+    assert(message.includes("settings.timezone (bad_value)"), `a rejected import names the rejected key: ${message}`);
+    assert.strictEqual(await reloaded, true,
+      "a rejected import reloads the page, so it stops showing values the panel refused");
+  } finally {
+    api.importStatus = 200;
+    api.importReport = null;
+  }
 }
 
 async function entitySuggestionValues(page, inputSelector, query = "light", expectedValues = []) {
@@ -1166,7 +1451,8 @@ async function assertClockBarEditorSmoke(page, posts, label) {
 
 async function runCase(browser, testCase) {
   const context = await browser.newContext({ viewport: testCase.viewport });
-  await installRoutes(context, testCase.slug);
+  const api = createDeviceApi(testCase.slug, testCase.slots);
+  await installRoutes(context, testCase.slug, api);
   const page = await context.newPage();
   const errors = [];
   const posts = [];
@@ -1182,6 +1468,7 @@ async function runCase(browser, testCase) {
     }
   });
   await installFakeEventSource(page);
+  await installDownloadCapture(page);
 
   try {
     await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`, { waitUntil: "domcontentloaded" });
@@ -1201,10 +1488,16 @@ async function runCase(browser, testCase) {
     await assertEmptyCellSettings(page, posts, testCase.name);
     if (testCase.exerciseInteractions) {
       await assertClockBarEditorSmoke(page, posts, testCase.name);
-      await assertBackupImportSmoke(page, posts, testCase);
+      await assertBackupExportSmoke(page, api, testCase.name);
+      await assertBackupImportSmoke(page, posts, api, testCase);
       await assertEditAndApplySmoke(page, posts, errors);
+      await assertLegacyV1ImportSmoke(page, api, testCase);
+      await assertBackupExportFallbackSmoke(page, api, testCase);
+      await assertBackupImportFailureSmoke(page, api, testCase);
     } else if (testCase.exerciseDeviceMocks) {
-      await assertBackupImportSmoke(page, posts, testCase);
+      await assertBackupExportSmoke(page, api, testCase.name);
+      await assertBackupImportSmoke(page, posts, api, testCase);
+      await assertLegacyV1ImportSmoke(page, api, testCase);
     }
   } catch (error) {
     fs.mkdirSync(FAILURE_DIR, { recursive: true });
