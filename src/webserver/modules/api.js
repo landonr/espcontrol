@@ -694,14 +694,6 @@ function postClockBar(on) {
   postSwitchWithObjectIds(entityName("screen_clock_bar"), entityObjectIds("screen_clock_bar"), on, CLOCK_BAR_UNAVAILABLE);
 }
 
-function postClockBarLayout(value) {
-  postTextWithObjectIds(
-    entityName("screen_clock_bar_layout"),
-    entityObjectIds("screen_clock_bar_layout"),
-    value,
-    CLOCK_BAR_UNAVAILABLE
-  );
-}
 
 function postClockBarTemperatureEntities(value) {
   var name = entityName("clock_bar_temperature_entities");
@@ -748,14 +740,6 @@ function postTemperatureDegreeSymbol(on) {
 var SUBPAGE_CHEVRON_UNAVAILABLE =
   "Subpage chevron setting is not available on this firmware. Update the device firmware, then reload this page.";
 
-function postSubpageChevron(on) {
-  postSwitchWithObjectIds(
-    entityName("screen_subpage_chevron"),
-    entityObjectIds("screen_subpage_chevron"),
-    on,
-    SUBPAGE_CHEVRON_UNAVAILABLE
-  );
-}
 
 var SCREEN_SCHEDULE_UNAVAILABLE =
   "Screen schedule is not available on this firmware. Update the device firmware, then reload this page.";

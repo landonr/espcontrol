@@ -589,13 +589,26 @@ inline bool derived_write(const char *section, const std::string &field, const s
   const bool settings = strcmp(section, "settings") == 0;
   const bool screen = strcmp(section, "screen") == 0;
 
-  // Accept and ignore, matching import, which overwrites whatever the envelope
-  // carried with the constant (app_backup.js:183).
+  // The layout is not user-configurable, so the incoming value is ignored - but the
+  // entity is still written, with the constant.
+  //
+  // It has restore_value: true and display.yaml:110 lays the clock bar out from
+  // whatever it holds, so a value stored by an older firmware would otherwise
+  // persist forever. The browser's import posted the constant back on every
+  // restore, which quietly healed that; ignoring the field outright would drop a
+  // repair users have always had.
   if (settings && field == "clock_bar_layout") {
-    if (value != CLOCK_BAR_FIXED_LAYOUT)
+    std::string write_detail;
+    *result = write_entity("text", "Screen: Clock Bar Layout", CLOCK_BAR_FIXED_LAYOUT,
+                           write_detail, dry_run);
+    if (value != CLOCK_BAR_FIXED_LAYOUT) {
       detail = std::string("clock_bar_layout is fixed at \"") + CLOCK_BAR_FIXED_LAYOUT +
                "\"; value ignored";
-    *result = WriteResult::UNCHANGED;
+      if (!write_succeeded(*result) && !write_detail.empty())
+        detail += " (" + write_detail + ")";
+    } else {
+      detail = write_detail;
+    }
     return true;
   }
   if (settings && field == "screensaver_mode") {
