@@ -50,7 +50,11 @@ SOURCE_TRUTH_ROWS: tuple[SourceTruthRow, ...] = (
     ),
     SourceTruthRow(
         "common/config/entity_names.json",
-        ("common/config/entity_names.yaml", "src/webserver/modules/entity_catalog.js"),
+        (
+            "common/config/entity_names.yaml",
+            "src/webserver/modules/entity_catalog.js",
+            "components/espcontrol/entity_backup_map_generated.h",
+        ),
         "python3 scripts/build.py entities",
         "`python3 scripts/build.py entities --check` and `npm run check:product`",
     ),
