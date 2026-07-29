@@ -77,6 +77,54 @@ curl -s "http://<device-ip>/text/Button%20On%20Color?detail=all"
 The setup page writes to these same text/select/number/switch entities, so the
 REST response shows the exact compact string firmware will parse.
 
+## Backup Export and Import
+
+The Backup card's two buttons do not go through per-entity writes. Both use the
+panel's config API (`docs/reference/config-api.md`), through
+`src/webserver/api/config_api.ts`:
+
+| Button | Request |
+|---|---|
+| Export | `GET /api/config` |
+| Import | `POST /api/config/import` |
+
+Three invariants here are load-bearing. Changing any of them silently breaks
+restores rather than failing loudly, so each has a test that bites.
+
+**One request, not sixty.** Import applies the planned values to page state and
+then sends a single envelope. `/api/config/import` validates every key before
+writing any, so a value the panel refuses cannot leave it half configured — which
+is exactly what the old per-entity path did, with no way to tell. Nothing else may
+write to the panel during an import.
+
+**Cards need `raw`.** The firmware imports cards from the encoded string and
+reports, rather than guesses at, a card that has none: rebuilding one in C++ would
+mean porting `serializeButtonConfig`. `withSerializedCards()` attaches it, using
+the same encoder the rest of the page saves cards with.
+
+**Version 1 handling stays in the browser.** Fitting an old layout onto the
+current grid is eighty lines of `planBackupButtonLayout`, and the firmware refuses
+version 1 envelopes rather than duplicate it. A version 1 file must therefore
+reach the panel already migrated to version 2.
+
+**A rejected import reloads the page.** After a refusal the page is showing values
+the panel does not have. State is only rebuilt from the device on load, so the
+reload is what stops the page lying about what is saved.
+
+Export reads the panel's own copy rather than rebuilding the envelope from page
+state, so the downloaded file carries the `raw` string actually stored for every
+card and cannot disagree with what is saved. It falls back to the page's snapshot
+with a warning banner when there is no config API to read — older firmware, or the
+documentation preview, which has no device behind it.
+
+Coverage lives in two places. `tests/web/config_api.test.ts` covers the transport
+against a stubbed `FetchLike` with no browser: one request per operation, the
+`Content-Type` the firmware requires, verbatim export bytes, `slot`/`raw` on every
+card, and each failure shape the panel can return. `scripts/check_web_browser_smoke.js`
+drives the real buttons against a stubbed `/api/config`, and asserts the download
+is the panel's bytes, that an import posts once and nothing else, that a version 1
+file arrives as version 2, and that a rejection names the refused key and reloads.
+
 ## Adding a Card Settings UI
 
 For a card type named `example`, create or update:

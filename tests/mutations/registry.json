@@ -64,5 +64,18 @@
       "node",
       "scripts/check_config_formats.js"
     ]
+  },
+  {
+    "id": "web-backup-card-raw",
+    "patch": "web-backup-card-raw.patch",
+    "command": [
+      "node",
+      "--test",
+      "tests/web/unit/application_contracts.test.js"
+    ],
+    "legacy_command": [
+      "node",
+      "scripts/check_device_api.js"
+    ]
   }
 ]

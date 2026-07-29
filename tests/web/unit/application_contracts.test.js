@@ -5,6 +5,7 @@ const { loadTypescriptTest } = require("./helpers/load_typescript_test");
 
 describe("browserless application contracts", () => {
   const { runClipboardFeatureTests } = loadTypescriptTest("tests/web/clipboard_feature.test.ts");
+  const { runConfigApiTests } = loadTypescriptTest("tests/web/config_api.test.ts");
   const { runDeviceApiTests } = loadTypescriptTest("tests/web/device_api.test.ts");
   const { runSettingsFeatureTests } = loadTypescriptTest("tests/web/settings_feature.test.ts");
   const { runStateContractTests } = loadTypescriptTest("tests/web/state_contract.test.ts");
@@ -23,5 +24,9 @@ describe("browserless application contracts", () => {
 
   test("preserves request fallback and ordering", async () => {
     await runDeviceApiTests();
+  });
+
+  test("reads and writes the panel configuration in one request each", async () => {
+    await runConfigApiTests();
   });
 });

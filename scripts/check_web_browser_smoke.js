@@ -128,7 +128,30 @@ function publicFirmwareVersions(slug) {
   };
 }
 
-async function installRoutes(context, slug) {
+// Stands in for the panel's HTTP config API. Backup export and import go through it
+// (GET /api/config, POST /api/config/import), so the stub has to be a real endpoint
+// rather than the blanket 204 every other espcontrol.test path gets - a 204 reads as
+// success with an empty body, which is exactly the failure these checks exist to
+// catch.
+//
+// `configJson` is text, not an object, so a test can assert the export downloads the
+// panel's bytes verbatim instead of a browser re-serialisation of them.
+function createDeviceConfigApi(device, slots) {
+  return {
+    configJson: JSON.stringify(panelConfigFixture(device, slots), null, 2),
+    configStatus: 200,
+    configReads: 0,
+    importStatus: 200,
+    importReport: null,
+    imports: [],
+  };
+}
+
+function successImportReport() {
+  return { ok: true, applied: 64, unchanged: 2, skipped: 0, failed: 0 };
+}
+
+async function installRoutes(context, slug, api = createDeviceConfigApi(slug, 0)) {
   const scriptPath = path.join(WEB_OUTPUT_DIR, "www.js");
   assert(
     fs.existsSync(scriptPath),
@@ -136,7 +159,53 @@ async function installRoutes(context, slug) {
   );
 
   await context.route("**/*", async (route) => {
-    const requestUrl = new URL(route.request().url());
+    const request = route.request();
+    const requestUrl = new URL(request.url());
+    if (
+      requestUrl.hostname === "espcontrol.test" &&
+      requestUrl.pathname === "/api/config" &&
+      request.method() === "GET"
+    ) {
+      api.configReads++;
+      if (api.configStatus !== 200) {
+        await route.fulfill({
+          status: api.configStatus,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: false, error: "not_found" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: api.configJson,
+      });
+      return;
+    }
+    if (
+      requestUrl.hostname === "espcontrol.test" &&
+      requestUrl.pathname === "/api/config/import" &&
+      request.method() === "POST"
+    ) {
+      const body = request.postData() || "";
+      let envelope = null;
+      try {
+        envelope = JSON.parse(body);
+      } catch (_) {
+        envelope = null;
+      }
+      api.imports.push({
+        body,
+        envelope,
+        contentType: request.headers()["content-type"] || "",
+      });
+      await route.fulfill({
+        status: api.importStatus,
+        contentType: "application/json",
+        body: JSON.stringify(api.importReport || successImportReport()),
+      });
+      return;
+    }
     if (
       requestUrl.hostname === "espcontrol.test" &&
       requestUrl.pathname === `/${slug}`
@@ -2426,6 +2495,38 @@ function backupFixture(device, slots) {
   };
 }
 
+// A version 1 backup: no `format`, and the layout is whatever the older panel wrote.
+// The migration that turns this into a version 2 envelope lives in the browser and
+// has to stay there - the firmware refuses version 1 outright rather than duplicate
+// eighty lines of grid fitting in C++ - so importing one has to still reach the panel
+// as version 2.
+function legacyV1BackupFixture(device, slots) {
+  const { format: _dropped, ...envelope } = backupFixture(device, slots);
+  return { ...envelope, version: 1 };
+}
+
+// The envelope as the panel itself would serve it. Every card carries the `raw`
+// string the device actually stores, which is what makes an exported backup a
+// byte-exact copy of what is saved rather than a re-encoding of it.
+function panelConfigFixture(device, slots) {
+  return {
+    version: 2,
+    format: "espcontrol.backup",
+    device,
+    source: { device, slots },
+    exported_at: "2026-06-01T09:30:00.000Z",
+    button_order: "1,2,3w,4",
+    button_on_color: "3355FF",
+    buttons: Array.from({ length: Math.max(slots, 0) }, (_unused, index) => ({
+      slot: index + 1,
+      raw: index === 0 ? "~light.kitchen,Kitchen,Lightbulb,Lightbulb" : "",
+    })),
+    subpages: {},
+    settings: { timezone: "America/Vancouver (GMT-8)", clock_bar: true },
+    screen: { brightness_day: 70, brightness_night: 30 },
+  };
+}
+
 function writeJsonFixture(name, value) {
   fs.mkdirSync(FAILURE_DIR, { recursive: true });
   const file = path.join(
@@ -2506,13 +2607,155 @@ async function startBannerCapture(page) {
   });
 }
 
-async function assertBackupImportSmoke(page, posts, testCase) {
+// Captures what a download would have been instead of letting one escape the
+// harness. Export builds a Blob and clicks a synthetic <a download>, so recording
+// the blob text at createObjectURL and swallowing that one click gives the assertions
+// the exact bytes the user would have received.
+async function installDownloadCapture(page) {
+  await page.addInitScript(() => {
+    window.__downloads = [];
+    var createObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = function (blob) {
+      var url = createObjectURL(blob);
+      var entry = { url: url, type: (blob && blob.type) || "", text: null, name: "" };
+      window.__downloads.push(entry);
+      if (blob && blob.text)
+        blob.text().then(function (text) {
+          entry.text = text;
+        });
+      return url;
+    };
+    var click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.hasAttribute("download")) {
+        var entry = window.__downloads.filter(function (candidate) {
+          return candidate.url === this.getAttribute("href");
+        }, this)[0];
+        if (entry) entry.name = this.getAttribute("download") || "";
+        return;
+      }
+      return click.apply(this, arguments);
+    };
+  });
+}
+
+async function clickBackupExport(page) {
+  await openBackupControls(page);
+  await page.getByRole("button", { name: "Export" }).click();
+}
+
+async function waitForDownload(page, count, label) {
+  const download = await page.waitForFunction(
+    (expected) => {
+      var downloads = (window.__downloads || []).filter(function (entry) {
+        return entry.text !== null;
+      });
+      return downloads.length >= expected ? downloads[expected - 1] : false;
+    },
+    count,
+    { timeout: 5000 },
+  );
+  const entry = await download.jsonValue();
+  assert(entry && entry.text, `${label}: export produced a downloadable file`);
+  return entry;
+}
+
+async function waitForImports(api, count, label) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (api.imports.length >= count) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(
+    `${label}: expected ${count} import request(s), saw ${api.imports.length}`,
+  );
+}
+
+// Export downloads the panel's own envelope, not a snapshot of this page.
+//
+// That is the whole reason it goes over the config API: the device's copy carries the
+// `raw` string stored for every card, so restoring it is byte-exact, and the file
+// cannot disagree with what is actually saved.
+async function assertBackupExportSmoke(page, api, label) {
+  const readsBefore = api.configReads;
+  const downloadsBefore = await page.evaluate(
+    () => (window.__downloads || []).length,
+  );
+  await clickBackupExport(page);
+  const exported = await waitForDownload(page, downloadsBefore + 1, label);
+  assert.strictEqual(
+    api.configReads,
+    readsBefore + 1,
+    `${label}: export reads GET /api/config once`,
+  );
+  assert.strictEqual(
+    exported.text,
+    api.configJson,
+    `${label}: export downloads the panel's bytes verbatim, not a re-serialisation`,
+  );
+  assert(
+    /^espcontrol-.*\.json$/.test(exported.name),
+    `${label}: export names the file for the panel: ${exported.name}`,
+  );
+  assert.strictEqual(
+    exported.type,
+    "application/json",
+    `${label}: export downloads JSON`,
+  );
+}
+
+// Older firmware has no config API, and the documentation preview has no device at
+// all. Export still has to produce a usable file in both cases, and has to say that
+// the file came from this page rather than from the panel.
+async function assertBackupExportFallbackSmoke(page, api, label) {
+  const downloadsBefore = await page.evaluate(
+    () => (window.__downloads || []).length,
+  );
+  await startBannerCapture(page);
+  api.configStatus = 404;
+  try {
+    await clickBackupExport(page);
+    const exported = await waitForDownload(page, downloadsBefore + 1, label);
+    const envelope = JSON.parse(exported.text);
+    assert.strictEqual(
+      envelope.format,
+      "espcontrol.backup",
+      `${label}: the fallback export is still a backup envelope`,
+    );
+    assert.strictEqual(
+      envelope.version,
+      2,
+      `${label}: the fallback export is still version 2`,
+    );
+    const banners = await page.evaluate(() => window.__bannerMessages || []);
+    assert(
+      banners.some(
+        (entry) =>
+          entry.className.includes("sp-warning") &&
+          entry.text.includes("Exported from this page"),
+      ),
+      `${label}: a fallback export says the panel's copy was unavailable: ${JSON.stringify(banners)}`,
+    );
+  } finally {
+    api.configStatus = 200;
+  }
+}
+
+// Import sends one request, and the panel is the only thing that writes.
+//
+// Previously this made ~60 individual entity writes, so a value the panel rejected
+// part way through left it half configured with no way to tell. /api/config/import
+// validates everything before writing anything, so the assertion that matters is
+// that nothing else is posted alongside it.
+async function assertBackupImportSmoke(page, posts, api, testCase) {
   const before = posts.length;
+  const importsBefore = api.imports.length;
   await importBackup(
     page,
     backupFixture(testCase.slug, testCase.slots),
     "same-device-backup",
   );
+  await waitForImports(api, importsBefore + 1, "same-device import");
   await page.waitForSelector(".sp-banner.sp-success");
   assert(
     (await page.locator(".sp-banner").textContent()).includes(
@@ -2520,222 +2763,65 @@ async function assertBackupImportSmoke(page, posts, testCase) {
     ),
     "same-device import succeeds",
   );
-  await waitForPost(
-    posts,
-    { domain: "text", name: "button_on_color", action: "set", value: "AA5500" },
-    "backup color import",
-    before,
+
+  assert.deepStrictEqual(
+    posts.slice(before).map((post) => post.path),
+    ["/api/config/import"],
+    "import writes nothing to the panel outside the single atomic request",
   );
-  await waitForPost(
-    posts,
-    { domain: "text", name: "button_3_config", action: "set" },
-    "backup subpage button config",
-    before,
+  assert.strictEqual(
+    api.imports.length,
+    importsBefore + 1,
+    "import sends exactly one envelope",
   );
-  await waitForPost(
-    posts,
-    { domain: "text", name: "Subpage 3 Config", action: "set" },
-    "backup subpage config",
-    before,
+
+  const sent = api.imports[api.imports.length - 1];
+  assert.strictEqual(
+    sent.contentType,
+    "application/json",
+    "import declares JSON, without which the firmware answers 415",
   );
-  await waitForPost(
-    posts,
-    { domain: "text", name: "Subpage 3 Config Ext", action: "set" },
-    "backup subpage config extension",
-    before,
+  const envelope = sent.envelope;
+  assert(envelope, `import sends parseable JSON: ${sent.body.slice(0, 200)}`);
+  assert.strictEqual(envelope.format, "espcontrol.backup", "the envelope names its format");
+  assert.strictEqual(envelope.version, 2, "the envelope is version 2");
+  assert.strictEqual(
+    envelope.button_on_color,
+    "AA5500",
+    "the imported colour reaches the panel",
   );
-  await waitForPost(
-    posts,
-    {
-      domain: "select",
-      name: "screen__timezone",
-      action: "set",
-      option: "Europe/London (GMT+0)",
-    },
-    "backup timezone import",
-    before,
+  assert.strictEqual(
+    envelope.settings.timezone,
+    "Europe/London (GMT+0)",
+    "imported settings reach the panel",
   );
-  await waitForPost(
-    posts,
-    { domain: "select", name: "screen__language", action: "set", option: "en" },
-    "backup language import",
-    before,
+  assert.strictEqual(
+    envelope.screen.brightness_day,
+    88,
+    "imported screen settings reach the panel",
   );
-  await waitForPost(
-    posts,
-    { domain: "switch", name: "screen__clock_bar_time", action: "turn_on" },
-    "backup clock bar time reset",
-    before,
+  assert.strictEqual(
+    envelope.buttons.length,
+    testCase.slots,
+    "the envelope carries one card per slot on this device",
   );
-  const screensaverImportPosts = [
-    [
-      { domain: "text", name: "screensaver_mode", action: "set", value: "timer" },
-      "backup screensaver mode import",
-    ],
-    [
-      {
-        domain: "text",
-        name: "presence_sensor_entity",
-        action: "set",
-        value: "binary_sensor.office_presence",
-      },
-      "backup screensaver presence import",
-    ],
-    [
-      {
-        domain: "switch",
-        name: "screen_saver__media_player_sleep_prevention",
-        action: "turn_on",
-      },
-      "backup media sleep prevention import",
-    ],
-    [
-      {
-        domain: "text",
-        name: "media_player_sleep_prevention_entity",
-        action: "set",
-        value: "media_player.living",
-      },
-      "backup media sleep prevention entity import",
-    ],
-    [
-      { domain: "switch", name: "screen_saver__cover_art", action: "turn_on" },
-      "backup cover art import",
-    ],
-    [
-      {
-        domain: "text",
-        name: "screen_saver__cover_art_entity",
-        action: "set",
-        value: "media_player.living",
-      },
-      "backup cover art entity import",
-    ],
-    [
-      {
-        domain: "text",
-        name: "screen_saver__cover_art_conditions",
-        action: "set",
-        value: "app_id=com.apple.TVMusic",
-      },
-      "backup cover art conditions import",
-    ],
-    [
-      {
-        domain: "number",
-        name: "screen_saver__cover_art_delay",
-        action: "set",
-        value: "30",
-      },
-      "backup cover art delay import",
-    ],
-    [
-      {
-        domain: "number",
-        name: "screen_saver__track_overlay_duration",
-        action: "set",
-        value: "10",
-      },
-      "backup cover art track overlay import",
-    ],
-    [
-      {
-        domain: "switch",
-        name: "screen_saver__hide_cover_art_on_external_input",
-        action: "turn_off",
-      },
-      "backup cover art external input import",
-    ],
-    [
-      {
-        domain: "select",
-        name: "home_assistant_artwork_protocol",
-        action: "set",
-        option: "https",
-      },
-      "backup Home Assistant artwork protocol import",
-    ],
-    [
-      {
-        domain: "number",
-        name: "home_assistant_artwork_port",
-        action: "set",
-        value: "9443",
-      },
-      "backup Home Assistant artwork port import",
-    ],
-    [
-      {
-        domain: "switch",
-        name: "firmware__auto_update",
-        action: "turn_off",
-      },
-      "backup firmware auto-update import",
-    ],
-    [
-      {
-        domain: "select",
-        name: "firmware__update_frequency",
-        action: "set",
-        option: "Weekly",
-      },
-      "backup firmware update frequency import",
-    ],
-    [
-      {
-        domain: "select",
-        name: "screen_saver__action",
-        action: "set",
-        option: "Screen Dimmed",
-      },
-      "backup screensaver action import",
-    ],
-    [
-      { domain: "switch", name: "screen_saver__clock", action: "turn_off" },
-      "backup clock screensaver switch import",
-    ],
-    [
-      {
-        domain: "number",
-        name: "screen_saver__dimmed_brightness",
-        action: "set",
-        value: "15",
-      },
-      "backup dimmed screensaver brightness import",
-    ],
-    [
-      { domain: "number", name: "screensaver_timeout", action: "set", value: "60" },
-      "backup screensaver timeout import",
-    ],
-    [
-      { domain: "number", name: "home_screen_timeout", action: "set", value: "120" },
-      "backup home screen timeout import",
-    ],
-  ];
-  for (const [expected, label] of screensaverImportPosts) {
-    await waitForPost(posts, expected, label, before);
-  }
-  await waitForPost(
-    posts,
-    {
-      domain: "number",
-      name: "Screen: Daytime Brightness",
-      action: "set",
-      value: "88",
-    },
-    "backup brightness import",
-    before,
-  );
-  await waitForPost(
-    posts,
-    { domain: "select", name: "screen__rotation", action: "set", option: "90" },
-    "backup rotation import",
-    before,
-  );
-  const importPosts = posts.slice(before);
+  // Without both of these the firmware imports no cards at all: it reads cards from
+  // `raw` and reports - rather than guesses at - a card that has none.
+  envelope.buttons.forEach((button, index) => {
+    assert.strictEqual(button.slot, index + 1, `card ${index + 1} declares its slot`);
+    assert.strictEqual(
+      typeof button.raw,
+      "string",
+      `card ${index + 1} carries the raw string the firmware imports from`,
+    );
+  });
   assert(
-    importPosts.length >= 3 && importPosts[1].time - importPosts[0].time >= 40,
-    `backup import posts should be throttled for device stability: ${JSON.stringify(importPosts.slice(0, 3), null, 2)}`,
+    envelope.buttons.some((button) => button.raw.includes("light.kitchen")),
+    `the imported card entities are encoded into raw: ${JSON.stringify(envelope.buttons.slice(0, 2))}`,
+  );
+  assert(
+    Object.keys(envelope.subpages || {}).length > 0,
+    "the imported subpage reaches the panel",
   );
 
   await importBackup(page, "{", "invalid-backup");
@@ -2746,6 +2832,11 @@ async function assertBackupImportSmoke(page, posts, testCase) {
     ),
     "invalid JSON shows an error",
   );
+  assert.strictEqual(
+    api.imports.length,
+    importsBefore + 1,
+    "an unparseable file is never sent to the panel",
+  );
 
   await startBannerCapture(page);
   await importBackup(
@@ -2753,6 +2844,7 @@ async function assertBackupImportSmoke(page, posts, testCase) {
     backupFixture("different-panel", 3),
     "cross-device-backup",
   );
+  await waitForImports(api, importsBefore + 2, "cross-device import");
   await page.waitForSelector(".sp-banner.sp-success");
   const warnings = await page.evaluate(() => window.__bannerMessages || []);
   assert(
@@ -2764,6 +2856,90 @@ async function assertBackupImportSmoke(page, posts, testCase) {
     ),
     `cross-device import shows an adaptation warning: ${JSON.stringify(warnings)}`,
   );
+}
+
+// A version 1 file still imports, and the panel still only ever sees version 2.
+//
+// The version 1 to version 2 layout migration is eighty lines of grid fitting that
+// lives in the browser; the firmware refuses version 1 rather than duplicate it. So
+// this is the check that the migration happens on this side of the wire.
+//
+// Runs after the layout-sensitive checks: a version 1 import remaps the grid, so slot
+// 1 is no longer the card the editor assertions expect.
+async function assertLegacyV1ImportSmoke(page, api, testCase) {
+  const importsBefore = api.imports.length;
+  await importBackup(
+    page,
+    legacyV1BackupFixture(testCase.slug, testCase.slots),
+    "legacy-v1-backup",
+  );
+  await waitForImports(api, importsBefore + 1, "version 1 import");
+  await page.waitForSelector(".sp-banner.sp-success");
+  const envelope = api.imports[api.imports.length - 1].envelope;
+  assert(envelope, "a version 1 import still sends an envelope");
+  assert.strictEqual(
+    envelope.version,
+    2,
+    "a version 1 file is migrated before it reaches the panel, which refuses version 1",
+  );
+  assert.strictEqual(
+    envelope.format,
+    "espcontrol.backup",
+    "the migrated envelope names its format",
+  );
+}
+
+// A rejected import has to say what was rejected, and must not leave this page showing
+// values the panel refused.
+async function assertBackupImportFailureSmoke(page, api, testCase) {
+  const importsBefore = api.imports.length;
+  api.importStatus = 400;
+  api.importReport = {
+    ok: false,
+    error: "validation_failed",
+    applied: 0,
+    failed: 1,
+    results: [
+      { key: "settings.language", result: "ok" },
+      { key: "settings.screen_rotation", result: "not_present" },
+      { key: "settings.timezone", result: "bad_value", detail: "not an option" },
+    ],
+  };
+  // The reload is scheduled for six seconds after the banner, so the watch has to be
+  // armed before the import runs.
+  const reloaded = page
+    .waitForEvent("framenavigated", { timeout: 12000 })
+    .then(() => true, () => false);
+  try {
+    await importBackup(
+      page,
+      backupFixture(testCase.slug, testCase.slots),
+      "rejected-backup",
+    );
+    await waitForImports(api, importsBefore + 1, "rejected import");
+    await page.waitForSelector(".sp-banner.sp-error");
+    const message = await page.locator(".sp-banner").textContent();
+    assert(
+      message.includes("nothing was applied"),
+      `a rejected import says nothing was applied: ${message}`,
+    );
+    assert(
+      message.includes("settings.timezone (bad_value)"),
+      `a rejected import names the rejected key: ${message}`,
+    );
+    assert(
+      !message.includes("not_present"),
+      `entities this panel does not have are not reported as failures: ${message}`,
+    );
+    assert.strictEqual(
+      await reloaded,
+      true,
+      "a rejected import reloads the page, so it stops showing values the panel refused",
+    );
+  } finally {
+    api.importStatus = 200;
+    api.importReport = null;
+  }
 }
 
 async function entitySuggestionValues(
@@ -3850,7 +4026,8 @@ async function assertNightScheduleSensorControls(page, posts, label) {
 
 async function runCase(browser, testCase) {
   const context = await browser.newContext({ viewport: testCase.viewport });
-  await installRoutes(context, testCase.slug);
+  const api = createDeviceConfigApi(testCase.slug, testCase.slots);
+  await installRoutes(context, testCase.slug, api);
   const page = await context.newPage();
   const errors = [];
   const posts = [];
@@ -3870,6 +4047,7 @@ async function runCase(browser, testCase) {
     }
   });
   await installFakeEventSource(page);
+  await installDownloadCapture(page);
 
   try {
     await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`, {
@@ -3915,12 +4093,20 @@ async function runCase(browser, testCase) {
     await assertEmptyCellSettings(page, posts, testCase.name);
     if (testCase.exerciseInteractions) {
       await assertClockBarEditorSmoke(page, posts, testCase.name);
-      await assertBackupImportSmoke(page, posts, testCase);
+      await assertBackupExportSmoke(page, api, testCase.name);
+      await assertBackupImportSmoke(page, posts, api, testCase);
       await assertEditSmoke(page, posts, errors);
       await assertCardTransferSmoke(page, posts, testCase.name);
       await assertApplySmoke(page, posts, errors);
+      // These three come last, and in this order: a version 1 import remaps the
+      // grid, and a rejected import reloads the page.
+      await assertLegacyV1ImportSmoke(page, api, testCase);
+      await assertBackupExportFallbackSmoke(page, api, testCase.name);
+      await assertBackupImportFailureSmoke(page, api, testCase);
     } else if (testCase.exerciseDeviceMocks) {
-      await assertBackupImportSmoke(page, posts, testCase);
+      await assertBackupExportSmoke(page, api, testCase.name);
+      await assertBackupImportSmoke(page, posts, api, testCase);
+      await assertLegacyV1ImportSmoke(page, api, testCase);
     }
   } catch (error) {
     fs.mkdirSync(FAILURE_DIR, { recursive: true });

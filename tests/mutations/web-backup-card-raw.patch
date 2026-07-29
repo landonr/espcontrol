@@ -1,0 +1,15 @@
+diff --git a/src/webserver/api/config_api.ts b/src/webserver/api/config_api.ts
+index 0e3943b4..015d241e 100644
+--- a/src/webserver/api/config_api.ts
++++ b/src/webserver/api/config_api.ts
+@@ -136,9 +136,9 @@ export function withSerializedCards<T extends CardEnvelope>(
+   envelope: T,
+   serializeCard: (card: Record<string, unknown>) => string,
+ ): T & { buttons: Record<string, unknown>[] } {
+   const buttons = (envelope.buttons || []).map((card, index) => {
+-    const withRaw: Record<string, unknown> = { slot: index + 1, raw: serializeCard(card) };
++    const withRaw: Record<string, unknown> = { slot: index + 1 };
+     for (const field in card) withRaw[field] = card[field];
+     return withRaw;
+   });
+   return { ...envelope, buttons };

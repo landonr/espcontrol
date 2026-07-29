@@ -261,7 +261,9 @@ declare global {
   var attachEntitySuggestions: any;
   var backLabelFromOrder: any;
   var backOrderToken: any;
+  var backupApplyToPanel: any;
   var backupEmptyButtonConfig: any;
+  var backupEnvelopeFromState: any;
   var backupExportFileDate: any;
   var backupExportFileName: any;
   var backupExportScreenSizeSlug: any;

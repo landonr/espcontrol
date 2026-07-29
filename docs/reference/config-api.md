@@ -6,7 +6,7 @@ description:
 
 # Config API
 
-The panel serves its whole configuration as JSON over HTTP, and accepts changes the same way. It is the same data you get from **Export** on the [Backup](/features/backup) page — the `espcontrol.backup` version 2 envelope — so anything you can set in the web interface you can also read and set from a script or a Home Assistant automation.
+The panel serves its whole configuration as JSON over HTTP, and accepts changes the same way. It is the same data — and now literally the same request — that **Export** on the [Backup](/features/backup) page downloads: the `espcontrol.backup` version 2 envelope. Anything you can set in the web interface you can also read and set from a script or a Home Assistant automation.
 
 This exists because the web interface was the only way to change most settings. Card and subpage configuration is stored in internal entities that never reach Home Assistant, so automations could not touch them at all, and there was no headless path for scripts.
 
@@ -48,7 +48,7 @@ Responses are always JSON, including errors.
 curl -s http://panel.local/api/config > my-panel.json
 ```
 
-The result is a complete, importable backup envelope — identical in shape to a browser export, with two extra fields (`exported_at` and `etag`) and a `raw` string on each card.
+The result is a complete, importable backup envelope. It is byte for byte the file **Export** downloads, so the two are interchangeable: every card carries the `raw` string the panel actually stores, plus `exported_at` and `etag`.
 
 `?section=` narrows the response. Valid sections are `meta`, `root`, `settings`, `screen`, `cards`, and `subpages`; `all` is the default.
 
@@ -231,7 +231,9 @@ Envelopes are validated the same way the web interface validates them, with the 
 
 ### Cards and subpages
 
-Cards import from their `raw` string. A panel export always has one, so panel-to-panel copies and restores are exact. A **browser** export has no `raw`, and those cards are skipped with a warning — import a browser export from the web interface.
+Cards import from their `raw` string. A panel export always has one, so panel-to-panel copies and restores are exact, and the web interface attaches one to every card before it sends an import.
+
+A hand-written envelope, or one exported by an older release of the web interface, may have cards with no `raw`. Those cards are skipped with a warning; import that file from the web interface instead, which encodes them on the way through.
 
 Subpages must be the pre-serialised string form. The `subpage_objects` field is ignored.
 

@@ -2,6 +2,7 @@ export interface FetchRequestInit {
   method?: string;
   cache?: "no-store";
   keepalive?: boolean;
+  headers?: Record<string, string>;
   body?: unknown;
 }
 

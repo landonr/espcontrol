@@ -13,6 +13,10 @@ You can save your entire panel configuration as a file and restore it later. You
 
 Backup files are versioned so newer EspControl releases can keep importing older backups safely. Older version 1 backups still import, and new exports use version 2 while keeping the same readable layout fields for compatibility.
 
+**Export saves the panel's own copy.** The file is what the panel actually has stored, not what the page happens to be showing, so restoring it puts the panel back exactly as it was.
+
+**Import is all or nothing.** The panel checks the whole file before changing anything. If a value in it cannot be used, nothing is applied and the page tells you which value was the problem, then reloads — the panel is never left half restored.
+
 ## Compatibility Notes
 
 EspControl keeps old saved card strings readable during upgrades. That means cards created before newer card options or compact subpage storage were added should still load, display, and export correctly after an update.

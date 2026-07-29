@@ -1,5 +1,6 @@
 import { state } from "../state/app_instance";
 import { liveGlobal, staticGlobal, type GlobalDescriptors } from "../runtime/globals";
+import { importPanelConfig, readPanelConfigJson, withSerializedCards } from "../api/config_api";
 export function installAppBackupModule(): GlobalDescriptors {
     // ── Export / Import ────────────────────────────────────────────────────
     function backupExportScreenSizeSlug(this: any, value?: any) {
@@ -20,8 +21,26 @@ export function installAppBackupModule(): GlobalDescriptors {
         return "espcontrol-" + backupExportScreenSizeSlug(CFG.screenSize) + "-" +
             backupExportFileDate(date) + ".json";
     }
-    function exportConfig(this: any) {
-        var data: any = createBackupConfig({
+    function downloadBackupJson(this: any, json?: any) {
+        var blob: any = new Blob([json], { type: "application/json" });
+        var url: any = URL.createObjectURL(blob);
+        var name: any = backupExportFileName();
+        var a: any = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+    }
+    // The envelope as this page sees it, built from in-memory state.
+    //
+    // Export reads the panel's own copy instead (see exportConfig), so this is now
+    // primarily the import path's serializer: the imported values are applied to
+    // state, then this turns them back into one envelope for a single atomic POST.
+    // It is also the export fallback when the panel has no config API.
+    function backupEnvelopeFromState(this: any) {
+        return createBackupConfig({
             device: DEVICE_ID,
             slots: NUM_SLOTS,
             exported_at: new Date().toISOString(),
@@ -100,24 +119,52 @@ export function installAppBackupModule(): GlobalDescriptors {
                 schedule_clock_text_color: normalizeHexColor(state.scheduleClockTextColor, "FFFFFF"),
             },
         });
-        var json: any = JSON.stringify(data, null, 2);
-        var blob: any = new Blob([json], { type: "application/json" });
-        var url: any = URL.createObjectURL(blob);
-        var name: any = backupExportFileName();
-        var a: any = document.createElement("a");
-        a.href = url;
-        a.download = name;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+    }
+    // Export reads the envelope from the panel rather than rebuilding it from this
+    // page's state. The device serves the same v2 envelope from GET /api/config, and
+    // its version is strictly better: every card carries the `raw` string the panel
+    // actually stores, so a restore is byte-exact instead of re-encoded, and the file
+    // cannot disagree with what is really saved.
+    //
+    // Falls back to this page's own snapshot when the panel has no config API - older
+    // firmware, or the documentation preview, which has no device behind it at all.
+    function exportConfig(this: any) {
+        return readPanelConfigJson(_deviceApi).then(function (this: any, outcome?: any) {
+            if (outcome.kind === "panel") {
+                downloadBackupJson(outcome.json);
+                return;
+            }
+            showBanner("Exported from this page - the panel's own copy was unavailable", "warning");
+            downloadBackupJson(JSON.stringify(backupEnvelopeFromState(), null, 2));
+        });
+    }
+    // Sends the freshly imported configuration to the panel as one request.
+    //
+    // The envelope is built from this page's state, which importConfig has already
+    // populated with the planned values, so the layout remapping and the version 1
+    // migration stay in the browser where they live - and where they must stay, since
+    // the firmware refuses version 1 envelopes outright.
+    function backupApplyToPanel(this: any) {
+        var envelope: any = withSerializedCards(backupEnvelopeFromState(), serializeButtonConfig);
+        return importPanelConfig(_deviceApi, envelope).then(function (this: any, outcome?: any) {
+            if (outcome.kind === "applied") {
+                showBanner("Configuration imported successfully", "success");
+                if (outcome.warning)
+                    showBanner(outcome.warning, "warning");
+                return;
+            }
+            showBanner(outcome.message, "error");
+            // This page is now showing values the panel rejected. Reloading is the
+            // only honest way back: state is rebuilt from the device, so what is on
+            // screen is what is really saved.
+            setTimeout(function (this: any) { location.reload(); }, 6000);
+        });
     }
     function importConfig(this: any) {
         var input: any = document.createElement("input");
         input.type = "file";
         input.accept = ".json";
         input.style.display = "none";
-        var importPostThrottleMs: any = 75;
         function cleanupInput(this: any) {
             if (input.parentNode)
                 input.parentNode.removeChild(input);
@@ -155,22 +202,20 @@ export function installAppBackupModule(): GlobalDescriptors {
                 for (var warningIdx: any = 0; warningIdx < backupPlan.warnings.length; warningIdx++) {
                     showBanner(backupPlan.warnings[warningIdx], "warning");
                 }
-                setPostThrottle(importPostThrottleMs);
-                resetPostQueueError();
-                postText(entityName("button_on_color"), backupPlan.config.button_on_color);
+                // Nothing below writes to the panel. The planned values are applied to
+                // this page's state, then sent as one POST /api/config/import at the
+                // end of this handler - see backupApplyToPanel(). Previously this
+                // function made ~60 individual entity writes, so a value the panel
+                // rejected part way through left it half configured with no way to
+                // tell.
                 for (var i: any = 0; i < NUM_SLOTS; i++) {
-                    var b: any = backupPlan.buttons[i];
-                    var n: any = i + 1;
-                    state.buttons[i] = backupNormalizeButtonConfig(b);
-                    saveButtonConfig(n);
+                    state.buttons[i] = backupNormalizeButtonConfig(backupPlan.buttons[i]);
                 }
                 state.subpages = {};
                 state.subpageRaw = {};
                 for (var subpageKey in backupPlan.subpages) {
                     state.subpages[subpageKey] = backupPlan.subpages[subpageKey];
-                    saveSubpageEntity(subpageKey);
                 }
-                postText(entityName("button_order"), backupPlan.button_order);
                 applyImportedButtonOrder(backupPlan.button_order, backupPlan.importedSizes);
                 state.onColor = backupPlan.config.button_on_color;
                 if (els.setOnColor && els.setOnColor._syncColor)
@@ -197,84 +242,19 @@ export function installAppBackupModule(): GlobalDescriptors {
                     state._outdoorOn = importedSettings.outdoorTempEnable;
                     state._indoorOn = importedSettings.indoorTempEnable;
                     applyClockBarTemperatureEntities(importedSettings.clockBarTemperatureEntities, false);
-                    postClockBarTemperatureEntities(serializeClockBarTemperatureEntities(importedSettings.clockBarTemperatureEntities));
-                    postSwitch(entityName("outdoor_temp_enable"), importedSettings.outdoorTempEnable);
-                    postSwitch(entityName("indoor_temp_enable"), importedSettings.indoorTempEnable);
-                    postText(entityName("outdoor_temp_entity"), importedSettings.outdoorTempEntity);
-                    postText(entityName("indoor_temp_entity"), importedSettings.indoorTempEntity);
-                    postClockBar(importedSettings.clockBar);
-                    postClockBarTime(importedSettings.clockBarTime);
-                    postNetworkStatusIcon(importedSettings.networkStatusIcon);
-                    if (CFG.features && CFG.features.voiceServices)
-                        postVoiceServices(importedSettings.voiceServices);
-                    if (CFG.features && CFG.features.alarmDelayAudio) {
-                        postAlarmDelayAudio(importedSettings.alarmDelayAudio);
-                        postAlarmDelayTts(importedSettings.alarmDelayTts);
-                        postAlarmDelayEntryAnnouncement(importedSettings.alarmDelayEntryAnnouncement);
-                        postAlarmDelayExitAnnouncement(importedSettings.alarmDelayExitAnnouncement);
-                        postAlarmDelayBeepVolume(importedSettings.alarmDelayBeepVolume);
-                        postAlarmDelayFinalCountdown(importedSettings.alarmDelayFinalCountdown);
-                    }
-                    postTemperatureDegreeSymbol(importedSettings.temperatureDegreeSymbol);
-                    postSubpageChevron(importedSettings.subpageChevron);
                     var importedTimezone: any = importedSettings.timezone;
                     var importedTemperatureUnit: any = importedSettings.temperatureUnit;
                     var importedLanguage: any = importedSettings.language;
                     var importedClockFormat: any = importedSettings.clockFormat;
-                    var hasNtpServer1: any = importedSettings.hasNtpServer1;
-                    var hasNtpServer2: any = importedSettings.hasNtpServer2;
-                    var hasNtpServer3: any = importedSettings.hasNtpServer3;
                     var importedNtpServer1: any = importedSettings.ntpServer1;
                     var importedNtpServer2: any = importedSettings.ntpServer2;
                     var importedNtpServer3: any = importedSettings.ntpServer3;
-                    if (s.timezone)
-                        postSelect(entityName("screen_timezone"), importedTimezone);
-                    if (s.language)
-                        postSelect(entityName("screen_language"), importedLanguage);
-                    postSelect(entityName("screen_temperature_unit"), importedTemperatureUnit);
-                    if (s.clock_format)
-                        postSelect(entityName("screen_clock_format"), importedClockFormat);
-                    if (hasNtpServer1) {
-                        postText(entityName("screen_ntp_server_1"), importedNtpServer1);
-                    }
-                    if (hasNtpServer2) {
-                        postText(entityName("screen_ntp_server_2"), importedNtpServer2);
-                    }
-                    if (hasNtpServer3) {
-                        postText(entityName("screen_ntp_server_3"), importedNtpServer3);
-                    }
                     var importedScreensaverMode: any = importedSettings.screensaverMode;
-                    postScreensaverMode(importedScreensaverMode);
-                    postPresenceSensorEntity(importedSettings.presenceSensorEntity);
-                    postMediaPlayerSleepPrevention(importedSettings.mediaPlayerSleepPrevention);
-                    postMediaPlayerSleepPreventionEntity(importedSettings.mediaPlayerSleepPreventionEntity);
-                    postCoverArtScreensaver(importedSettings.coverArtScreensaver);
-                    postCoverArtMediaPlayerEntity(importedSettings.coverArtMediaPlayerEntity);
-                    postCoverArtSecondaryMediaPlayerEntity(importedSettings.coverArtSecondaryMediaPlayerEntity);
-                    postCoverArtConditions(importedSettings.coverArtAttributeConditions);
-                    postCoverArtDelay(importedSettings.coverArtDelay);
-                    postCoverArtTrackOverlayDuration(importedSettings.coverArtTrackOverlayDuration);
-                    postCoverArtHideExternalInput(importedSettings.coverArtHideExternalInput);
-                    postHomeAssistantArtworkProtocol(importedSettings.coverArtHomeAssistantProtocol);
-                    postHomeAssistantArtworkPort(importedSettings.coverArtHomeAssistantPort);
-                    if (firmwareUpdateControlsVisible()) {
-                        postFirmwareAutoUpdate(importedSettings.autoUpdate);
-                        postFirmwareUpdateFrequency(importedSettings.updateFrequency);
-                    }
                     var importedScreensaverAction: any = importedSettings.screensaverAction;
                     var importedScreensaverDimmedBrightness: any = importedSettings.screensaverDimmedBrightness;
                     var importedClockBrightnessDay: any = importedSettings.clockBrightnessDay;
                     var importedClockBrightnessNight: any = importedSettings.clockBrightnessNight;
-                    postScreensaverAction(importedScreensaverAction);
-                    postClockScreensaver(importedScreensaverAction === "clock");
-                    postClockBrightnessDay(importedClockBrightnessDay);
-                    postClockBrightnessNight(importedClockBrightnessNight);
-                    postScreensaverDimmedBrightness(importedScreensaverDimmedBrightness);
-                    postScreensaverTimeout(importedSettings.screensaverTimeout);
-                    postHomeScreenTimeout(importedSettings.homeScreenTimeout);
                     var importedScreenRotation: any = importedSettings.screenRotation;
-                    if (CFG.features && CFG.features.screenRotation)
-                        postSelect(entityName("screen_rotation"), importedScreenRotation);
                     state.clockBarTemperatureEntities = importedSettings.clockBarTemperatureEntities;
                     state._clockBarTemperatureEntitiesReceived = true;
                     state._indoorOn = importedSettings.indoorTempEnable;
@@ -383,22 +363,6 @@ export function installAppBackupModule(): GlobalDescriptors {
                     state.scheduleDimmedBrightness = importedScreenSettings.scheduleDimmedBrightness;
                     state.scheduleClockBrightness = importedScreenSettings.scheduleClockBrightness;
                     state.scheduleClockTextColor = importedScreenSettings.scheduleClockTextColor;
-                    postNumber(entityName("screen_daytime_brightness"), state.brightnessDayVal);
-                    postNumber(entityName("screen_nighttime_brightness"), state.brightnessNightVal);
-                    postAutomaticBrightnessEnabled(state.automaticBrightnessEnabled);
-                    postBrightnessDawnTime(state.brightnessDawnTime);
-                    postBrightnessDuskTime(state.brightnessDuskTime);
-                    postScreenScheduleTrigger(state.scheduleTrigger);
-                    postScreenScheduleSensorActivation(state.scheduleSensorActivation);
-                    postScreenScheduleOnHour(state.scheduleOnHour);
-                    postScreenScheduleOffHour(state.scheduleOffHour);
-                    postScreenScheduleMode(state.scheduleMode);
-                    postScreenScheduleWakeTimeout(state.scheduleWakeTimeout);
-                    postScreenScheduleWakeBrightness(state.scheduleWakeBrightness);
-                    postScreenScheduleDimmedBrightness(state.scheduleDimmedBrightness);
-                    postScreenScheduleClockBrightness(state.scheduleClockBrightness);
-                    postText(entityName("screen_schedule_clock_text_color"), state.scheduleClockTextColor);
-                    postScreenScheduleEnabled(state.scheduleEnabled);
                     if (els.setDayBrightness) {
                         els.setDayBrightness.value = state.brightnessDayVal;
                         els.setDayBrightnessVal.textContent = Math.round(state.brightnessDayVal) + "%";
@@ -414,12 +378,8 @@ export function installAppBackupModule(): GlobalDescriptors {
                 renderPreview();
                 renderButtonSettings();
                 switchTab("screen");
-                setPostThrottle(0);
-                postQueueIdle().then(function (this: any) {
-                    if (!postQueueHadError())
-                        showBanner("Configuration imported successfully", "success");
-                });
                 cleanupInput();
+                backupApplyToPanel();
             };
             reader.readAsText(input.files[0]);
         });
@@ -430,6 +390,8 @@ export function installAppBackupModule(): GlobalDescriptors {
         "backupExportScreenSizeSlug": staticGlobal(backupExportScreenSizeSlug),
         "backupExportFileDate": staticGlobal(backupExportFileDate),
         "backupExportFileName": staticGlobal(backupExportFileName),
+        "backupEnvelopeFromState": staticGlobal(backupEnvelopeFromState),
+        "backupApplyToPanel": staticGlobal(backupApplyToPanel),
         "exportConfig": staticGlobal(exportConfig),
         "importConfig": staticGlobal(importConfig),
     };
